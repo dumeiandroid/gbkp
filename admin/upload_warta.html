@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Upload Warta Jemaat</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#faf7f2;color:#2c1f0e;font:16px/1.5 system-ui,sans-serif}
+header{background:#3a2510;color:#faf7f2;padding:20px;border-bottom:4px solid #c9973a}
+header a{color:#e8c06d;font-size:14px}
+h1{margin:6px 0 0;font:700 26px Georgia,serif}
+main{max-width:680px;margin:auto;padding:20px}
+label{display:block;font-weight:700;margin:16px 0 6px}
+input,select,button{font:inherit;width:100%;padding:11px;border:1.5px solid #e0d4c0;border-radius:6px;background:#fff;color:inherit}
+button{margin-top:20px;background:#5c3d1e;color:#fff;font-weight:700;cursor:pointer}
+button:disabled{opacity:.45;cursor:not-allowed}
+#status{margin:14px 0;font-weight:700;white-space:pre-line}
+#preview{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+#preview img{width:100%;border:1px solid #e0d4c0}
+</style>
+</head>
+<body>
+<header><a href="warta.html">Lihat warta</a><h1>Upload Warta Jemaat</h1></header>
+<main>
+  <label for="tgl">Tanggal warta (default: Minggu depan)</label>
+  <input type="date" id="tgl">
+  <label for="x01">Akan disimpan sebagai</label>
+  <input id="x01" readonly>
+  <label for="sandi">Sandi konversi</label>
+  <input type="password" id="sandi" autocomplete="current-password">
+  <label for="file">File warta (DOC, DOCX, atau PDF)</label>
+  <input type="file" id="file" accept=".doc,.docx,.pdf">
+  <button id="btn" disabled>Upload warta</button>
+  <div id="status" role="status"></div>
+  <div id="preview"></div>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+const API    = 'https://lidan-co-id.pages.dev/api/db_gbkp1';
+const R2     = 'https://lidan.co.id/api/upload_r2_lidan';
+const FOLDER = 'warta/';   // folder di R2, samakan dengan warta.html
+const KEY    = 'admin';
+const KONVERSI = 'https://GANTI-ALAMAT-WORKER.workers.dev';  // alamat worker_konversi.js
+
+const $ = id => document.getElementById(id);
+let pages = [];      // hasil konversi JPG
+let pdfBlob = null;  // hasil konversi PDF
+
+const pad = n => String(n).padStart(2, '0');
+const iso = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+const minggu = new Date();
+minggu.setDate(minggu.getDate() + (7 - minggu.getDay()));
+$('tgl').value = iso(minggu);
+
+function formatTanggal() {
+  $('x01').value = $('tgl').value.split('-').reverse().join('-');   // 27-12-2026
+}
+$('tgl').onchange = formatTanggal;
+formatTanggal();
+try { $('sandi').value = localStorage.getItem('sandiKonversi') || ''; } catch (e) {}
+
+async function api(query = '', method = 'GET', body) {
+  const res = await fetch(`${API}?table=warta${query}`, {
+    method,
+    headers: {'X-Custom-Auth': KEY, ...(body && {'Content-Type': 'application/json'})},
+    body: body && JSON.stringify(body)
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.success === false) throw new Error(json.error || `API HTTP ${res.status}`);
+  return json;
+}
+
+async function kePdf(file) {
+  if (/\.pdf$/i.test(file.name)) return file;
+  const fd = new FormData();
+  fd.append('file', file);
+  const res = await fetch(KONVERSI, {method: 'POST', headers: {'X-Custom-Auth': $('sandi').value}, body: fd});
+  if (!res.ok) throw new Error(await res.text());
+  try { localStorage.setItem('sandiKonversi', $('sandi').value); } catch (e) {}
+  return res.blob();
+}
+
+const lock = on => ['tgl','sandi','file'].forEach(id => $(id).disabled = on);
+
+$('file').onchange = async () => {
+  const file = $('file').files[0];
+  pages = []; pdfBlob = null; $('preview').innerHTML = ''; $('btn').disabled = true;
+  if (!file) return;
+  lock(true);
+  try {
+    $('status').textContent = 'Mengubah dokumen ke PDF...';
+    pdfBlob = await kePdf(file);
+    const pdf = await pdfjsLib.getDocument({data: await pdfBlob.arrayBuffer(), isEvalSupported: false}).promise;
+    for (let i = 1; i <= pdf.numPages; i++) {
+      $('status').textContent = `Mengubah halaman ${i}/${pdf.numPages} ke JPG...`;
+      const page = await pdf.getPage(i);
+      const viewport = page.getViewport({scale: 1400 / page.getViewport({scale: 1}).width});
+      const c = document.createElement('canvas');
+      c.width = viewport.width; c.height = viewport.height;
+      await page.render({canvasContext: c.getContext('2d'), viewport, background: '#fff'}).promise;
+      const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.88));
+      pages.push(blob);
+      const img = new Image();
+      img.src = URL.createObjectURL(blob);
+      img.alt = `Halaman ${i}`;
+      $('preview').appendChild(img);
+    }
+    $('status').textContent = `${pages.length} halaman siap. Cek hasilnya, lalu tekan Upload.`;
+    $('btn').disabled = false;
+  } catch (e) {
+    $('status').textContent = `Konversi gagal: ${e.message}`;
+    $('file').value = '';
+  }
+  lock(false);
+};
+
+async function upload(blob, name) {
+  const fd = new FormData();
+  fd.append('file', blob, name);
+  fd.append('customName', FOLDER + name);
+  const r = await fetch(R2, {method: 'POST', headers: {'X-Custom-Auth': KEY}, body: fd}).then(r => r.json());
+  if (!r.success) throw new Error(r.error || `Gagal upload ${name}`);
+}
+
+$('btn').onclick = async () => {
+  const x_01 = $('x01').value.trim(), tgl = $('tgl').value;
+  if (!x_01 || !tgl) return alert('Tanggal belum diisi.');
+  $('btn').disabled = true; lock(true);
+  try {
+    const lama = ((await api()).data || []).find(r => String(r.x_01).trim() === x_01);
+    if (lama && !confirm(`Warta ${x_01} sudah ada. Ganti dengan file ini?`)) {
+      $('status').textContent = 'Dibatalkan.';
+    } else {
+      const base = tgl.replaceAll('-', '');   // 20261227
+      const gambar = [];
+      for (let i = 0; i < pages.length; i++) {
+        const nama = `${base}_page-${String(i+1).padStart(4,'0')}.jpg`;
+        $('status').textContent = `Upload gambar ${i+1}/${pages.length}...`;
+        await upload(pages[i], nama);
+        gambar.push(nama);
+      }
+      $('status').textContent = 'Upload PDF...';
+      const x_03 = `${base}.pdf`;
+      await upload(pdfBlob, x_03);
+      $('status').textContent = 'Menyimpan ke tabel warta...';
+      const data = {x_01, x_02: gambar.join('|'), x_03};
+      await (lama ? api(`&id_x=${lama.id_x}`, 'PUT', data) : api('', 'POST', data));
+      $('status').textContent = `Selesai. Warta ${x_01} tersimpan.`;
+      $('file').value = '';
+      lock(false);
+      return;
+    }
+  } catch (e) {
+    $('status').textContent = `Gagal: ${e.message}\nBoleh tekan Upload lagi.`;
+  }
+  $('btn').disabled = false; lock(false);
+};
+</script>
+</body>
+</html>
